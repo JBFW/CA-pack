@@ -1,0 +1,265 @@
+#!/bin/bash
+
+# v 0.1
+
+export PKCS11_MODULE_PATH=/usr/lib/librtpkcs11ecp.so
+DIR='./ca'
+
+progname=${0##*/}
+
+###########################################################
+# Create CA
+run_ca_init(){
+
+  if [ -d ${DIR} ]; then
+    echo
+    echo "Directory $DIR already exists!"
+    exit 1
+  fi
+
+  mkdir -p ${DIR}/{certs,crl,newcerts,private}
+  chmod 700 ${DIR}/private
+  touch ${DIR}/index.txt
+  echo 1000 > ${DIR}/serial
+  echo 1000 > ${DIR}/crlnumber
+
+  cat <<EOF > ${DIR}/openssl.cnf
+[ ca ]
+default_ca = CA_default
+
+[ CA_default ]
+dir               = './ca'
+database          = \$dir/index.txt
+serial            = \$dir/serial
+private_key       = \$dir/private/ca.key.pem
+certificate       = \$dir/certs/ca.cert.pem
+crl               = \$dir/crl/ca.crl.pem
+new_certs_dir     = \$dir/newcerts
+crl_dir           = \$dir/crl
+certs             = \$dir/certs
+crlnumber         = \$dir/crlnumber
+default_md        = sha256
+default_crl_days  = 40
+policy            = policy_any
+
+[ policy_any ]
+commonName              = supplied
+countryName             = optional
+stateOrProvinceName     = optional
+localityName            = optional
+organizationName        = optional
+organizationalUnitName  = optional
+emailAddress            = optional
+EOF
+
+  # private key CA
+  openssl genrsa -out ${DIR}/private/ca.key.pem 4096
+  chmod 400 ${DIR}/private/ca.key.pem
+
+  # public key CA
+  openssl req -x509 \
+    -days 3650 \
+    -key ${DIR}/private/ca.key.pem \
+    -out ${DIR}/certs/ca.cert.pem
+
+  # empty revoke list
+  openssl ca -gencrl -config ${DIR}/openssl.cnf -out ${DIR}/crl/ca.crl.pem
+
+  # check
+  echo
+  openssl x509 -in ${DIR}/certs/ca.cert.pem -noout -text |more
+
+}
+
+# Create user certificate
+run_ca_createCert(){
+  read -e -p "Enter user nickname: " user_nick
+
+  if [ "x$user_nick" = "x" ]; then
+    exit 0
+  fi
+
+  if [ ! -f "${DIR}/newcerts/$user_nick.key.pem" ]; then
+    openssl genrsa -out "${DIR}/newcerts/$user_nick.key.pem" 2048
+  fi
+
+
+  if [ ! -f "${DIR}/newcerts/$user_nick.key.pem" ]; then
+    echo
+    echo "ERROR: private key is not created!"
+    exit 1
+  fi
+
+  rm -f "${DIR}/newcerts/$user_nick.csr.pem"
+
+  openssl req -new \
+    -key "${DIR}/newcerts/$user_nick.key.pem" \
+    -out "${DIR}/newcerts/$user_nick.csr.pem" \
+    -subj "/CN=$user_nick"
+
+  if [ ! -f "${DIR}/newcerts/$user_nick.csr.pem" ]; then
+    echo
+    echo "ERROR: certificate request is not created!"
+    exit 1
+  fi
+
+  rm -f "${DIR}/newcerts/$user_nick.cert.pem"
+
+  openssl ca -config ${DIR}/openssl.cnf \
+    -days 365 -notext -md sha256 \
+    -in "${DIR}/newcerts/$user_nick.csr.pem" \
+    -out "${DIR}/newcerts/$user_nick.cert.pem"
+
+  if [ ! -f "${DIR}/newcerts/$user_nick.cert.pem" ]; then
+    echo
+    echo "ERROR: certificate is not signed!"
+    exit 1
+  fi
+
+  ls ca/*/${user_nick}.*
+
+  echo "Signed certificate: ${DIR}/newcerts/$user_nick.cert.pem"
+
+  echo
+  openssl verify \
+    -CAfile ${DIR}/certs/ca.cert.pem \
+    "${DIR}/newcerts/$user_nick.cert.pem" 
+
+}
+
+# Create user certificate for USB token
+run_ca_createUSBCert(){
+  read -e -p "Enter user nickname: " user_nick
+
+  if [ "x$user_nick" = "x" ]; then
+    exit 0
+  fi
+
+  read -s -p "Enter token PIN: " user_pin
+
+  if [ "x$user_pin" = "x" ]; then
+    exit 0
+  fi
+
+  UPIN="$user_pin" pkcs11-tool --module $PKCS11_MODULE_PATH  --pin env:UPIN \
+    --keypairgen --key-type rsa:2048 \
+    --label "$user_nick"
+
+  openssl req -new -engine pkcs11 \
+    -keyform engine \
+    -key "pkcs11:object=$user_nick;type=private" \
+    -subj "/CN=$user_nick" \
+    -out "${DIR}/newcerts/$user_nick.csr.pem"
+
+  openssl ca -config ${DIR}/openssl.cnf \
+    -days 365 -notext -md sha256 \
+    -in  "${DIR}/newcerts/$user_nick.csr.pem" \
+    -out "${DIR}/newcerts/$user_nick.cert.pem"
+
+  UPIN="$user_pin" pkcs11-tool --module $PKCS11_MODULE_PATH  --pin env:UPIN \
+    --write-object "${DIR}/newcerts/$user_nick.cert.pem" --type cert \
+    --label "$user_nick"
+
+  echo "Signed certificate: ${DIR}/newcerts/$user_nick.cert.pem"
+
+  echo
+  openssl verify \
+    -CAfile ${DIR}/certs/ca.cert.pem \
+    "${DIR}/newcerts/$user_nick.cert.pem" 
+
+  UPIN="$user_pin" pkcs11-tool --module $PKCS11_MODULE_PATH  --pin env:UPIN -O --type cert
+
+}
+
+# revoke user certificate
+run_ca_revoke(){
+  openssl ca -config ${DIR}/openssl.cnf \
+    -revoke "$infile" \
+    -keyfile ${DIR}/private/ca.key.pem \
+    -cert ${DIR}/certs/ca.cert.pem
+
+  openssl ca -gencrl -config ${DIR}/openssl.cnf -out ${DIR}/crl/ca.crl.pem
+
+  openssl crl -in ${DIR}/crl/ca.crl.pem -noout -text
+
+  echo
+  openssl verify -crl_check \
+    -CRLfile ${DIR}/crl/ca.crl.pem  \
+    -CAfile ${DIR}/certs/ca.cert.pem \
+    "$infile"
+
+  if [ $? -ne 0 ] ; then
+    echo 
+    echo "OK: this certificate MUST BE revoked, verification MUST fail"
+  fi
+
+}
+
+run_ca_sign(){
+  user_nick=$(echo "$infile" | grep -oP '(?<=/)[^/\.]+(?=\.)')
+
+  openssl ca -config ${DIR}/openssl.cnf \
+    -days 365 -notext -md sha256 \
+    -in "$1" \
+    -out "${DIR}/newcerts/$user_nick.cert.pem"
+
+  if [ $? -ne 0 ] || [ ! -f "${DIR}/newcerts/$user_nick.cert.pem" ]; then
+    echo
+    echo "ERROR: certificate is not signed!"
+    exit 1
+  fi
+
+  ls ca/*/${user_nick}.*
+
+  echo "Signed certificate: ${DIR}/newcerts/$user_nick.cert.pem"
+
+  echo
+  openssl verify \
+    -CAfile ${DIR}/certs/ca.cert.pem \
+    "${DIR}/newcerts/$user_nick.cert.pem" 
+
+}
+
+run_renew_crl(){
+  openssl ca -gencrl -config ${DIR}/openssl.cnf -out ${DIR}/crl/ca.crl.pem
+
+  openssl crl -in ${DIR}/crl/ca.crl.pem -noout -text
+
+  echo
+  echo "CRL updated"
+
+}
+
+###########################################################
+
+if [ "$progname" = "ca_init" ]; then
+  run_ca_init
+elif [ "$progname" = "ca_createCert" ]; then
+  run_ca_createCert
+elif [ "$progname" = "ca_createUSBCert" ]; then
+  run_ca_createUSBCert
+elif [ "$progname" = "ca_revoke" ]; then
+  if [ -f "$1" ] ; then
+    infile=$1
+    run_ca_revoke
+  else
+    echo
+    echo "No input file"
+    run_renew_crl
+  fi
+elif [ "$progname" = "ca_sign" ]; then
+  if [ -f "$1" ] ; then
+    infile=$1
+    run_ca_sign
+  else
+    echo
+    echo "No input file"
+  fi
+else
+  if [ ! -f "ca_init" ]; then ln -s ca_pack ca_init ; fi
+  if [ ! -f "ca_createCert" ]; then ln -s ca_pack ca_createCert ; fi
+  if [ ! -f "ca_createUSBCert" ]; then ln -s ca_pack ca_createUSBCert ; fi
+  if [ ! -f "ca_revoke" ]; then ln -s ca_pack ca_revoke ; fi
+  if [ ! -f "ca_sign" ]; then ln -s ca_pack ca_sign ; fi
+fi
+
